@@ -64,7 +64,14 @@ def observe(obs: dict[str, NDArray[np.floating]], last_actions: NDArray) -> NDAr
     gate_offset = obs["gates_pos"][targets] - pos  # Where the next gates are, relative to the drone
     gate_normal = R.from_quat(obs["gates_quat"][targets]).as_matrix()[:, :, 0] * directions[:, None]
     obstacle_offset = obs["obstacles_pos"][:, :2] - pos[:2]  # Poles are vertical
+    all_offset = obs["gates_pos"] - pos  # All gates, to keep clear of their frames
+    all_normal = R.from_quat(obs["gates_quat"]).as_matrix()[:, :, 0]
     parts = [pos, obs["vel"], rot, gate_offset, gate_normal, obstacle_offset, last_actions]
+    nearest_first = np.argsort(np.linalg.norm(obstacle_offset, axis=-1))
+    parts += [all_offset, all_normal, obstacle_offset[nearest_first]]
+    # Which positions are exact: objects that have been within sensor range
+    poles_seen = np.asarray(obs["obstacles_visited"])
+    parts += [obs["gates_visited"], poles_seen, poles_seen[nearest_first]]
     return np.concatenate([np.asarray(p, dtype=np.float32).reshape(-1) for p in parts])
 
 
@@ -143,7 +150,9 @@ class E2ERacerNumpy(Controller):
             The command [roll, pitch, yaw, thrust] as a numpy array.
         """
         start = time.perf_counter()
-        action = policy_mean(self._layers, observe(obs, self._last_actions))
+        # Older weights take a shorter input, without the blocks at the end of the observation
+        n_inputs = self._layers[0][0].shape[0]
+        action = policy_mean(self._layers, observe(obs, self._last_actions)[:n_inputs])
         self._last_actions = np.roll(self._last_actions, 1, axis=0)
         self._last_actions[0] = action
         # Map the action in [-1, 1] to tilt angles and total thrust, yaw stays at zero

@@ -18,6 +18,11 @@ A faster policy, saved next to the default one:
     python -m lsy_drone_racing.control.e2e.train --max_speed 3.0 --time_penalty 0.02 \
         --drone_radius 0.08 --out policy_fast.npz
 
+One policy for level 2 and level 3: 70 % of the episodes on random tracks, the rest on level 2:
+
+    python -m lsy_drone_racing.control.e2e.train --random_share 0.7 --total_steps 5e8 \
+        --out policy_l3.npz
+
 Continue training saved weights with different settings (``--max_tilt`` must stay the same):
 
     python -m lsy_drone_racing.control.e2e.train --init policy_fast.npz --time_penalty 0.03 \
@@ -142,6 +147,10 @@ def load_params(path: Path, params: dict, max_tilt: float) -> dict:
     params = params | {"actor": read_layers(data)}
     if "log_std" in data:  # Older files hold only the actor, the critic then starts from scratch
         params |= {"critic": read_layers(data, "c"), "log_std": jnp.asarray(data["log_std"])}
+    # Weights trained with a shorter observation ignore the inputs that were added since
+    for name in ("actor", "critic"):
+        w, b = params[name][0]
+        params[name][0] = (jnp.pad(w, ((0, env.OBS_DIM - w.shape[0]), (0, 0))), b)
     return params
 
 
@@ -260,6 +269,8 @@ def train(
     thrust_range: float = env.THRUST_SCALE_RANGE,
     bias_range: float = env.RPY_BIAS_RANGE,
     max_delay: int = env.MAX_DELAY_STEPS,
+    random_share: float = 0.0,
+    pole_radius: float = env.POLE_RADIUS,
     init: str | None = None,
     out: str = POLICY_PATH.name,
     **overrides: int | float,
@@ -284,6 +295,11 @@ def train(
             rad, like a real drone that is not perfectly trimmed.
         max_delay: Commands are randomly delayed by 0 to this many control steps of 20 ms.
             Both make the policy tolerate a real drone that differs from the simulation.
+        random_share: Share of the episodes that fly a random track as in level 3. The others
+            fly the track of ``config``. 0 trains for level 2 only, 0.7 gives one policy for
+            both levels.
+        pole_radius: Collision size of the poles in m. The real poles are thin. Thicker poles
+            in training end every close pass in a crash, so the policy learns to keep away.
         init: File name of saved weights in ``control/e2e/`` to continue from, instead of
             starting with a random network.
         out: File name of the saved weights inside ``control/e2e/``. The controller flies
@@ -301,6 +317,8 @@ def train(
         thrust_range,
         bias_range,
         max_delay,
+        random_share,
+        pole_radius,
     )
     path = POLICY_PATH.parent / out
     n_updates = cfg.total_steps // (cfg.n_envs * cfg.n_steps)
@@ -325,6 +343,7 @@ def train(
         f"Speed limit {max_speed} m/s, time penalty {time_penalty}, drone radius {drone_radius} m, "
         f"tilt limit {max_tilt} rad, spin penalty {spin_penalty}, thrust +-{thrust_range:.0%}, "
         f"attitude bias +-{bias_range} rad, delay up to {20 * max_delay} ms, "
+        f"random tracks {random_share:.0%}, pole radius {pole_radius} m, "
         f"start from {init or 'scratch'}, "
         f"saving to {path.name}"
     )

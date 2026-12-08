@@ -193,7 +193,7 @@ class RandTrajEnv(DroneEnv):
         self.disturbances = {mode: rng_spec2fn(spec) for mode, spec in specs.items()}
         if "dynamics" in self.disturbances:
             disturbance_fn = build_dynamics_disturbance_fn(self.disturbances["dynamics"])
-            insert_fn_before(self.sim.step_pipeline, "integrate", disturbance_fn)
+            insert_fn_before(self.sim.step_pipeline, "integration", disturbance_fn)
             self.sim.build_step_fn()
 
         # Update observation space
@@ -315,14 +315,14 @@ class RandTrajEnv(DroneEnv):
         """Reset randomization."""
 
         # Spin up rotors to help takeoff
-        def _reset_randomization_so_rpy(data: SimData, mask: Array) -> SimData:
+        def _reset_randomization_so_rpy(data: SimData, _: SimData, mask: Array) -> SimData:
             rotor_vel = 0.05 * jp.ones(
                 (data.core.n_worlds, data.core.n_drones, data.states.rotor_vel.shape[-1])
             )
             data = data.replace(states=leaf_replace(data.states, mask, rotor_vel=rotor_vel))
             return data
 
-        def _reset_randomization_first_principles(data: SimData, mask: Array) -> SimData:
+        def _reset_randomization_first_principles(data: SimData, _: SimData, mask: Array) -> SimData:
             rotor_vel = 10000.0 * jp.ones(
                 (data.core.n_worlds, data.core.n_drones, data.states.rotor_vel.shape[-1])
             )

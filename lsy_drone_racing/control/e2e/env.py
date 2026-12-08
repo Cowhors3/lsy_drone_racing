@@ -13,6 +13,9 @@ The file is organised in the order the data flows:
 5. Geometry         gate passing and collision checks
 6. Observation      what the policy sees (shared with the deployed controller)
 7. Reset and step   the usual RL interface
+
+One policy for level 2 and level 3: with ``--random_share`` a part of the episodes flies the fixed
+track of the config and the rest a completely new track, generated like level 3 generates it.
 """
 
 from __future__ import annotations
@@ -23,10 +26,13 @@ from typing import NamedTuple
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 import toml
 from crazyflow.dynamics import load_params
 from jax import Array
 from jax.scipy.spatial.transform import Rotation
+
+from lsy_drone_racing.envs.randomize import build_random_track_fn
 
 # region 1. Constants
 
@@ -48,8 +54,10 @@ GATE_OPENING = 0.2  # Half width of the square opening
 GATE_OUTER = 0.36  # Half width of the gate frame
 GATE_DEPTH = 0.01  # Half thickness of the gate frame
 STAND_HALF_WIDTH = 0.05  # The stand is a square post below the frame
-POLE_RADIUS = 0.015
-N_GATES_AHEAD = 2  # The policy sees the next two gates
+POLE_RADIUS = 0.015  # Real size. Train with ``--pole_radius`` to make the policy keep its distance
+N_GATES_AHEAD = 2  # The policy is told which two gates come next
+N_GATES = 4  # Gates and poles on the track. The policy sees all of them to avoid their frames
+N_OBSTACLES = 4
 AIM_MAX_DISTANCE = 0.6  # How far in front of a gate the reward may place its aim point
 DETOUR_CLEARANCE = 0.2  # Distance kept from the frame of the gate just passed when going around it
 
@@ -61,6 +69,8 @@ R_TIME = 0.01  # Default penalty per step. Train with ``--time_penalty`` to push
 R_ACTION_RATE = 0.01  # Penalty on action changes, keeps commands smooth for the real drone
 R_SPIN = 0.002  # Default penalty on roll and pitch rates, ``--spin_penalty`` allows quick turns
 R_SPEED = 0.2  # Penalty on flying faster than MAX_SPEED
+R_POLE = 0.1  # Penalty per step right at a pole, fades to zero at POLE_MARGIN
+POLE_MARGIN = 0.4  # m, horizontal distance the drone should keep from the poles
 MAX_SPEED = 2.0  # m/s, default speed limit. Train with ``--max_speed`` for faster laps
 
 # Domain randomization, makes the policy robust to the differences between simulation and the
@@ -70,6 +80,7 @@ THRUST_SCALE_RANGE = 0.15  # Default +-15 % thrust, covers battery level and mot
 RPY_GAIN_RANGE = 0.20  # +-20 % strength of the onboard attitude response
 RPY_BIAS_RANGE = 0.03  # rad, default constant roll and pitch offset of the real drone
 START_YAW_RANGE = 0.2  # rad, the drone is never placed perfectly straight
+START_MARGIN = 0.5  # m, on a random track the start pad keeps this distance from the arena limits
 MAX_DELAY_STEPS = 2  # By default commands arrive 0, 1 or 2 control steps late (0 to 40 ms)
 DELAY_BUFFER = 4  # Longest delay the environment can simulate, in control steps
 
@@ -78,14 +89,18 @@ POS_NOISE = 0.003  # m, motion capture
 VEL_NOISE = 0.05  # m/s, the velocity is estimated and therefore noisier
 RPY_NOISE = 0.01  # rad
 
-OBS_DIM = 3 + 3 + 9 + 6 * N_GATES_AHEAD + 2 * 4 + ACTION_DIM * N_ACTION_HISTORY
+# Older policies lack the last blocks (all gates, poles sorted by distance, which objects have
+# been seen). New blocks are appended at the end, so that the controller can still fly older
+# policies by cutting the observation to their input size.
+OBS_DIM = 3 + 3 + 9 + 6 * N_GATES_AHEAD + 2 * N_OBSTACLES + ACTION_DIM * N_ACTION_HISTORY
+OBS_DIM += 6 * N_GATES + 2 * N_OBSTACLES + N_GATES + 2 * N_OBSTACLES
 
 
 # region 2. Track
 
 
 class Track(NamedTuple):
-    """Nominal track layout and the constants of the drone model."""
+    """Fixed track layout of the config and the constants of the drone model."""
 
     gates_pos: Array  # (G, 3)
     gates_rpy: Array  # (G, 3)
@@ -100,9 +115,11 @@ class Track(NamedTuple):
     gate_pos_noise: Array  # (3,)
     gate_rpy_noise: Array  # (3,)
     obstacle_noise: Array  # (3,)
+    random_share: Array  # Share of episodes on a random track (level 3) instead of the fixed one
     max_speed: Array  # m/s, flying faster than this is penalized
     time_penalty: Array  # Reward lost per step, the only term that rewards a short lap time
     drone_radius: Array  # m, collision size of the drone during training
+    pole_radius: Array  # m, collision size of the poles during training
     max_tilt: Array  # rad, roll and pitch command at the action limit
     spin_penalty: Array  # Reward lost per (rad/s)^2 of roll and pitch rate
     thrust_range: Array  # Thrust of the real drone differs by up to this fraction
@@ -130,9 +147,11 @@ def load_track(
     thrust_range: float = THRUST_SCALE_RANGE,
     bias_range: float = RPY_BIAS_RANGE,
     max_delay: int = MAX_DELAY_STEPS,
+    random_share: float = 0.0,
+    pole_radius: float = POLE_RADIUS,
     drone: str = "cf21B_500",
 ) -> Track:
-    """Load the nominal track and the drone parameters."""
+    """Load the fixed track and the drone parameters."""
     cfg = toml.load(Path(__file__).parents[3] / "config" / config)["env"]
     track, noise = cfg["track"], cfg["randomizations"]
     order = jnp.array(track["gate_order"])
@@ -151,9 +170,11 @@ def load_track(
         gate_pos_noise=f32(noise["gate_pos"]["kwargs"]["maxval"]),
         gate_rpy_noise=f32(noise["gate_rpy"]["kwargs"]["maxval"]),
         obstacle_noise=f32(noise["obstacle_pos"]["kwargs"]["maxval"]),
+        random_share=f32(random_share),
         max_speed=f32(max_speed),
         time_penalty=f32(time_penalty),
         drone_radius=f32(drone_radius),
+        pole_radius=f32(pole_radius),
         max_tilt=f32(max_tilt),
         spin_penalty=f32(spin_penalty),
         thrust_range=f32(thrust_range),
@@ -187,7 +208,11 @@ class State(NamedTuple):
     # Race progress
     target: Array  # Index into the gate sequence of the next gate to pass
     step: Array
-    # True (randomized) track of this episode and which objects the drone has seen so far
+    # Nominal track of this episode: what the drone is told before it has seen an object
+    nominal_gates_pos: Array  # (G, 3)
+    nominal_gates_quat: Array  # (G, 4)
+    nominal_obstacles_pos: Array  # (O, 3)
+    # True track (nominal + noise) and which objects the drone has seen so far
     gates_pos: Array  # (G, 3)
     gates_quat: Array  # (G, 4)
     obstacles_pos: Array  # (O, 3)
@@ -299,7 +324,7 @@ def check_obstacles(pos: Array, state: State, track: Track) -> Array:
     """True if the drone touches one of the vertical poles."""
     dist = jnp.linalg.norm(pos[:2] - state.obstacles_pos[:, :2], axis=-1)
     below_top = pos[2] < state.obstacles_pos[:, 2] + track.drone_radius
-    return jnp.any((dist < POLE_RADIUS + track.drone_radius) & below_top)
+    return jnp.any((dist < track.pole_radius + track.drone_radius) & below_top)
 
 
 def approach_distance(
@@ -353,6 +378,8 @@ def observe(
     targets: Array,
     directions: Array,
     last_actions: Array,
+    gates_seen: Array,
+    obstacles_seen: Array,
 ) -> Array:
     """Build the policy input. Used both in training and by the deployed controller.
 
@@ -366,6 +393,15 @@ def observe(
         targets: Ids of the next gates to pass, shape (N_GATES_AHEAD,).
         directions: Passing direction of those gates (+1 or -1), shape (N_GATES_AHEAD,).
         last_actions: The most recent policy actions, newest first, shape (N_ACTION_HISTORY, 3).
+        gates_seen: Which gates have been within sensor range, shape (G,).
+        obstacles_seen: Which poles have been within sensor range, shape (O,).
+
+    The next gates tell the policy where to go. All gates and poles tell it what stands in the
+    way. The poles are given twice: in the order of their ids, and sorted from the nearest to the
+    farthest. On a random track the nearest pole is the one that matters, whatever its id.
+
+    The seen flags tell the policy which positions are exact. An object that has not been seen
+    yet may stand up to 15 cm from where it is reported, so it needs a wider berth.
 
     Returns:
         The observation vector of length ``OBS_DIM``.
@@ -373,17 +409,22 @@ def observe(
     gate_offset = gates_pos[targets] - pos  # Where the next gates are, relative to the drone
     gate_normal = Rotation.from_quat(gates_quat[targets]).as_matrix()[:, :, 0] * directions[:, None]
     obstacle_offset = obstacles_pos[:, :2] - pos[:2]  # Poles are vertical, height is irrelevant
+    all_offset = gates_pos - pos
+    all_normal = Rotation.from_quat(gates_quat).as_matrix()[:, :, 0]
     parts = [pos, vel, rot, gate_offset, gate_normal, obstacle_offset, last_actions]
+    nearest_first = jnp.argsort(jnp.linalg.norm(obstacle_offset, axis=-1))
+    parts += [all_offset, all_normal, obstacle_offset[nearest_first]]
+    parts += [gates_seen, obstacles_seen, obstacles_seen[nearest_first]]
     return jnp.concatenate([p.reshape(-1) for p in parts])
 
 
 def observe_state(state: State, track: Track) -> Array:
     """Observation of a training state. Unseen objects are reported at their nominal pose."""
-    nominal_quat = Rotation.from_euler("xyz", track.gates_rpy).as_quat()
-    gates_pos = jnp.where(state.gates_seen[:, None], state.gates_pos, track.gates_pos)
-    gates_quat = jnp.where(state.gates_seen[:, None], state.gates_quat, nominal_quat)
+    seen = state.gates_seen[:, None]
+    gates_pos = jnp.where(seen, state.gates_pos, state.nominal_gates_pos)
+    gates_quat = jnp.where(seen, state.gates_quat, state.nominal_gates_quat)
     obstacles_pos = jnp.where(
-        state.obstacles_seen[:, None], state.obstacles_pos, track.obstacles_pos
+        state.obstacles_seen[:, None], state.obstacles_pos, state.nominal_obstacles_pos
     )
     # The drone state is measured with noise
     k_pos, k_vel, k_rpy = jax.random.split(jax.random.fold_in(state.key, 1), 3)
@@ -402,13 +443,19 @@ def observe_state(state: State, track: Track) -> Array:
         track.gate_sequence[ahead],
         track.gate_direction[ahead],
         state.actions[:N_ACTION_HISTORY],
+        state.gates_seen,
+        state.obstacles_seen,
     )
 
 
 def update_seen(state: State, track: Track) -> State:
-    """Objects within sensor range reveal their true position and stay revealed."""
-    gate_dist = jnp.linalg.norm(state.gates_pos - state.pos, axis=-1)
-    obstacle_dist = jnp.linalg.norm(state.obstacles_pos - state.pos, axis=-1)
+    """Objects within sensor range reveal their true position and stay revealed.
+
+    As in the course environment, the range is measured horizontally. A pole is therefore seen at
+    any flight height, although its position is the one of its top.
+    """
+    gate_dist = jnp.linalg.norm(state.gates_pos[:, :2] - state.pos[:2], axis=-1)
+    obstacle_dist = jnp.linalg.norm(state.obstacles_pos[:, :2] - state.pos[:2], axis=-1)
     return state._replace(
         gates_seen=state.gates_seen | (gate_dist < track.sensor_range),
         obstacles_seen=state.obstacles_seen | (obstacle_dist < track.sensor_range),
@@ -418,22 +465,55 @@ def update_seen(state: State, track: Track) -> State:
 # region 7. Reset and step
 
 
+def random_layout(key: Array, start_pos: Array, track: Track) -> tuple[Array, Array, Array]:
+    """Draw a complete random track around the start pad with the generator level 3 uses.
+
+    Gates keep their height and order. Each gate roughly faces the way from the previous one.
+
+    Returns:
+        Gate positions (G, 3), gate rpy (G, 3) and pole positions (O, 3).
+    """
+    # The generator needs plain numbers, so ``track`` must not be an argument of a jitted function
+    gates_z, obstacles_z = np.asarray(track.gates_pos)[:, 2], np.asarray(track.obstacles_pos)[:, 2]
+    low, high = np.asarray(track.pos_low), np.asarray(track.pos_high)
+    generate = build_random_track_fn(gates_z, obstacles_z, low, high)
+    gates_pos, gates_quat, obstacles_pos = generate(start_pos, key)
+    yaw = 2 * jnp.arctan2(gates_quat[:, 2], gates_quat[:, 3])  # The gates are only turned in yaw
+    return gates_pos, jnp.zeros_like(gates_pos).at[:, 2].set(yaw), obstacles_pos
+
+
 def reset(key: Array, track: Track) -> State:
     """Start a new episode with a freshly randomized track and drone.
+
+    The nominal track is the fixed one of the config or, in ``random_share`` of the episodes, a
+    new random one. The true track is the nominal one plus noise, as in level 2 and level 3.
 
     Half of the episodes start on the start pad. The other half start in flight just behind a
     random gate, so that the later gates are practised as often as the first one.
     """
-    keys = jax.random.split(key, 17)
+    keys = jax.random.split(key, 20)
 
     def uniform(k: Array, half_range: Array | float, shape: tuple = ()) -> Array:
         return jax.random.uniform(k, shape, minval=-1.0, maxval=1.0) * half_range
 
-    # Randomized track
-    gates_pos = track.gates_pos + uniform(keys[0], track.gate_pos_noise, track.gates_pos.shape)
-    gates_rpy = track.gates_rpy + uniform(keys[1], track.gate_rpy_noise, track.gates_rpy.shape)
+    # Nominal track and start pad: fixed, or random with the pad anywhere inside the arena
+    flat = jnp.array([1.0, 1.0, 0.0])
+    random_track = jax.random.uniform(keys[17]) < track.random_share
+    center, size = (track.pos_high + track.pos_low) / 2, (track.pos_high - track.pos_low) / 2
+    fixed_pad = track.start_pos + uniform(keys[5], 0.1, (3,)) * flat
+    random_pad = (center + uniform(keys[18], size - START_MARGIN, (3,))) * flat
+    random_pad = random_pad + track.start_pos * (1 - flat)  # Same height as the fixed pad
+    pad_pos = jnp.where(random_track, random_pad, fixed_pad)
+    layout = random_layout(keys[19], pad_pos, track)
+    nominal_gates_pos = jnp.where(random_track, layout[0], track.gates_pos)
+    nominal_gates_rpy = jnp.where(random_track, layout[1], track.gates_rpy)
+    nominal_obstacles_pos = jnp.where(random_track, layout[2], track.obstacles_pos)
+
+    # True track
+    gates_pos = nominal_gates_pos + uniform(keys[0], track.gate_pos_noise, track.gates_pos.shape)
+    gates_rpy = nominal_gates_rpy + uniform(keys[1], track.gate_rpy_noise, track.gates_rpy.shape)
     gates_quat = Rotation.from_euler("xyz", gates_rpy).as_quat()
-    obstacles_pos = track.obstacles_pos + uniform(
+    obstacles_pos = nominal_obstacles_pos + uniform(
         keys[2], track.obstacle_noise, track.obstacles_pos.shape
     )
 
@@ -442,7 +522,6 @@ def reset(key: Array, track: Track) -> State:
     target = jnp.where(
         jax.random.bernoulli(keys[3]), 0, jax.random.randint(keys[4], (), 1, n_targets)
     )
-    pad_pos = track.start_pos + uniform(keys[5], 0.1, (3,)) * jnp.array([1.0, 1.0, 0.0])
     prev_gate = track.gate_sequence[target - 1]
     exit_dir = Rotation.from_quat(gates_quat[prev_gate]).as_matrix()[:, 0]
     exit_dir = exit_dir * track.gate_direction[target - 1]
@@ -464,6 +543,9 @@ def reset(key: Array, track: Track) -> State:
         actions=jnp.zeros((1 + DELAY_BUFFER, ACTION_DIM)),
         target=target,
         step=jnp.zeros((), dtype=jnp.int32),
+        nominal_gates_pos=nominal_gates_pos,
+        nominal_gates_quat=Rotation.from_euler("xyz", nominal_gates_rpy).as_quat(),
+        nominal_obstacles_pos=nominal_obstacles_pos,
         gates_pos=gates_pos,
         gates_quat=gates_quat,
         obstacles_pos=obstacles_pos,
@@ -498,13 +580,15 @@ def step(state: State, action: Array, track: Track) -> tuple[State, Array, Array
     passed, hit_gate = check_gates(state.pos, moved.pos, state, track)
     out_of_bounds = jnp.any((moved.pos < track.pos_low) | (moved.pos > track.pos_high))
     out_of_bounds |= (moved.pos[2] <= 0.0) & (state.step > TAKEOFF_STEPS)  # Landed outside takeoff
-    crashed = hit_gate | check_obstacles(moved.pos, state, track) | out_of_bounds
+    hit_pole = check_obstacles(moved.pos, state, track)
+    crashed = hit_gate | hit_pole | out_of_bounds
     target = state.target + passed
     finished = target >= track.gate_sequence.shape[0]
     timeout = state.step + 1 >= MAX_STEPS
     done = crashed | finished | timeout
 
-    # 3) Reward: approach the next gate from its front, pass it, stay smooth, do not crash
+    # 3) Reward: approach the next gate from its front, pass it, stay smooth, keep away from the
+    # poles, do not crash
     gate = track.gate_sequence[state.target]
     direction = track.gate_direction[state.target]
     last_gate = track.gate_sequence[jnp.maximum(state.target - 1, 0)]
@@ -518,6 +602,9 @@ def step(state: State, action: Array, track: Track) -> tuple[State, Array, Array
         has_last_gate=(state.target > 0) & (last_gate != gate),
     )
     progress = distance(state.pos) - distance(moved.pos)
+    # The true pole positions are only revealed at close range, so the policy must keep a margin
+    pole_dist = jnp.min(jnp.linalg.norm(moved.pos[:2] - state.obstacles_pos[:, :2], axis=-1))
+    too_close = jnp.maximum(1.0 - pole_dist / POLE_MARGIN, 0.0)
     reward = (
         R_PROGRESS * progress
         + R_GATE * passed
@@ -526,6 +613,7 @@ def step(state: State, action: Array, track: Track) -> tuple[State, Array, Array
         - R_ACTION_RATE * jnp.sum((action - state.actions[0]) ** 2)
         - track.spin_penalty * jnp.sum(moved.rpy_rates[:2] ** 2)
         - R_SPEED * jnp.maximum(jnp.linalg.norm(moved.vel) - track.max_speed, 0.0) ** 2
+        - R_POLE * too_close
     )
 
     # 4) Continue the episode, or start a new one if it ended
@@ -535,4 +623,5 @@ def step(state: State, action: Array, track: Track) -> tuple[State, Array, Array
     fresh = reset(reset_key, track)
     next_state = jax.tree.map(lambda a, b: jnp.where(done, a, b), fresh, moved)
     info = {"passed": passed, "crashed": crashed, "finished": finished, "done": done}
+    info |= {"hit_gate": hit_gate, "hit_pole": hit_pole, "out_of_bounds": out_of_bounds}
     return next_state, reward, done, info

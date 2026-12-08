@@ -53,7 +53,8 @@ class E2ERacer(Controller):
 
         @jax.jit
         def act(*observation: jax.Array) -> jax.Array:
-            return policy_mean(actor, env.observe(*observation))
+            # Older weights take a shorter input, without the blocks at the end of the observation
+            return policy_mean(actor, env.observe(*observation)[: actor[0][0].shape[0]])
 
         self._act = act
         self.compute_control(obs)  # Warm-up call, compiles the policy before the race starts
@@ -84,6 +85,8 @@ class E2ERacer(Controller):
             sequence[ahead],
             np.asarray(obs["gate_sequence_direction"])[ahead],
             self._last_actions,
+            obs["gates_visited"],
+            obs["obstacles_visited"],
         )
         self._last_actions = np.roll(self._last_actions, 1, axis=0)
         self._last_actions[0] = action
