@@ -9,51 +9,12 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import hybrid  # noqa: E402
 
-DEFAULT_PROFILE = {
-    "ADR_L3_APPROACH_GAIN": "2.25",
-    "ADR_L3_ASCENT_LEAD": "0.15",
-    "ADR_L3_BLEND": "0.25",
-    "ADR_L3_CONTROL": "rl_mpc",
-    "ADR_L3_CROSSING_GAIN": "1.20",
-    "ADR_L3_CROSSING_TAPER": ".18",
-    "ADR_L3_CRUISE": "1.15",
-    "ADR_L3_DESCENT_CLEARANCE": "0.55",
-    "ADR_L3_DESCENT_GAIN": "1.1",
-    "ADR_L3_DESCENT_LEAD": "1.4",
-    "ADR_L3_DETOUR_OFFSET": ".5",
-    "ADR_L3_DETOUR_PREVIEW": ".35",
-    "ADR_L3_DETOUR_SEARCH": "1",
-    "ADR_L3_DIAGONAL": ".55",
-    "ADR_L3_EXIT_LOOKAHEAD": ".11",
-    "ADR_L3_FLAT_ONLY": "0",
-    "ADR_L3_GATE_BLEND": ".4",
-    "ADR_L3_GATE_PREVIEW": ".15",
-    "ADR_L3_GATE_PREVIEW_LIMIT": ".15",
-    "ADR_L3_GATE_RELEASE": ".20",
-    "ADR_L3_GATE_SCALE": "0.75",
-    "ADR_L3_LOOK_AHEAD": "1",
-    "ADR_L3_MERGE_DESCENT": "1",
-    "ADR_L3_MIDCOURSE_SHORTCUT": "1.15",
-    "ADR_L3_MPC_EFFORT": ".016",
-    "ADR_L3_OVERLAP": "0.16",
-    "ADR_L3_PACE": "1.4",
-    "ADR_L3_Q_FILE": "pace_q_responsive.npy",
-    "ADR_L3_SEGMENT_PACE": "1",
-    "ADR_L3_SHORTCUT": "0.25",
-    "ADR_L3_SIDE_DETOUR": "1",
-    "ADR_L3_TRACKER": "tracker_combined.npz",
-    "ADR_L3_TRANSIT_ONLY": "1",
-    "ADR_L3_VERTICAL_GAIN": "1.45",
-}
-
 PACE_FACTORS = (1.0, 0.88, 1.10, 1.20)
 STATE_COUNT = 8
 
 
 class RacingController(hybrid.LearnedTracker):
     def __init__(self, obs, info, config):
-        for name, value in DEFAULT_PROFILE.items():
-            os.environ.setdefault(name, value)
         super().__init__(obs, info, config)
         self.base_cruise = self.cruise
         self.mode = os.getenv("ADR_L3_CONTROL", "rl_mpc")
