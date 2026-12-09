@@ -1,0 +1,68 @@
+"""Finite-horizon velocity MPC with a tabular reinforcement-learning pace policy."""
+
+import os
+import sys
+from pathlib import Path
+
+import numpy as np
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import hybrid  # noqa: E402
+
+PACE_FACTORS = (1.0, 0.88, 1.10, 1.20)
+STATE_COUNT = 8
+
+
+class RacingController(hybrid.LearnedTracker):
+    def __init__(self, obs, info, config):
+        super().__init__(obs, info, config)
+        self.base_cruise = self.cruise
+        self.mode = os.getenv("ADR_L3_CONTROL", "rl_mpc")
+        self.table = (
+            np.load(
+                Path(__file__).with_name(os.getenv("ADR_L3_Q_FILE", "pace_q.npy")),
+                allow_pickle=False,
+            )
+            if self.mode == "rl_mpc"
+            else np.zeros((STATE_COUNT, len(PACE_FACTORS)))
+        )
+        self.interval = max(1, round(config.env.freq * 0.3))
+        dt = 0.1
+        horizon = 6
+        influence = dt * np.tril(np.ones((horizon, horizon)))
+        effort = float(os.getenv("ADR_L3_MPC_EFFORT", "0.03"))
+        cost = influence.T @ influence + effort * np.eye(horizon)
+        self.feedback = np.linalg.solve(cost, influence.T @ np.ones(horizon))[0]
+        self.adaptive_feedback = float(os.getenv("ADR_L3_FEEDBACK_BOOST", "0"))
+        self.tick = 0
+        self.pace_action = 0
+
+    def pace_state(self, obs):
+        count = int(obs["n_gates_passed"])
+        stage = min(count, len(obs["gate_sequence"]) - 1)
+        gate = int(obs["gate_sequence"][stage])
+        distance = np.linalg.norm(np.asarray(obs["gates_pos"][gate]) - obs["pos"])
+        high = float(obs["pos"][2]) > 1.6
+        return 4 * int(high) + int(np.digitize(distance, [0.65, 1.25, 2.0]))
+
+    def compute_control(self, obs, info=None):
+        if self.mode == "baseline":
+            return super().compute_control(obs, info)
+        if self.mode == "rl_mpc" and self.tick % self.interval == 0:
+            self.pace_action = int(self.table[self.pace_state(obs)].argmax())
+        self.tick += 1
+        self.cruise = self.base_cruise * PACE_FACTORS[self.pace_action]
+        reference = self.target_velocity(obs)
+        measured = np.asarray(obs["vel"])
+        error = reference - measured
+        gain = self.feedback
+        if self.adaptive_feedback:
+            speed = np.linalg.norm(reference)
+            along = (measured @ reference) / max(speed, 1e-6)
+            lateral = np.linalg.norm(measured - along * reference / max(speed, 1e-6))
+            matched = np.clip((along - 0.30) / 0.8, 0, 1)
+            aligned = np.clip(1 - lateral / 0.6, 0, 1)
+            gain *= 1 + self.adaptive_feedback * matched * aligned
+        # MPC solves the velocity-integrator model over 0.6 s. The existing
+        # inner loop accepts a velocity error calibrated at 5 m/s² per m/s.
+        return self.track_velocity(error * (gain / 5.0))
