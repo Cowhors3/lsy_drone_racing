@@ -1,17 +1,12 @@
 """Use the geometric gate planner with a learned velocity tracking policy."""
 
 import os
-import sys
 from pathlib import Path
 
 import numpy as np
 
-FOLDER = Path(__file__).resolve().parent
-if str(FOLDER) not in sys.path:
-    sys.path.insert(0, str(FOLDER))
-
-from policy import load_policy, network  # noqa: E402
-from teacher import GateTeacher  # noqa: E402
+from .policy import load_policy, network
+from .teacher import GateTeacher
 
 
 class LearnedTracker(GateTeacher):
