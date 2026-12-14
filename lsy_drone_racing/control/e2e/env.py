@@ -47,9 +47,15 @@ MAX_TILT = 0.6  # rad, default roll and pitch limit. Train with ``--max_tilt`` f
 N_ACTION_HISTORY = 2  # Past actions in the observation, lets the policy cope with delay
 
 # Geometry of the course hardware (see envs/assets/gate.xml and obstacle.xml)
-# Drone approximated as a sphere. The simulator uses a 0.14 m wide box, so 0.10 leaves 3 cm of
-# margin on each side. Train with ``--drone_radius`` to trade this margin for speed.
+# The drone has two collision shapes, chosen with ``--collision``:
+# - "sphere" (default): the same reach in every direction. 0.10 m is 3 cm more than the arms.
+#   Train with ``--drone_radius`` to trade this margin for speed.
+# - "box": the flat box the simulator checks, turned with the drone. Above and below it reaches
+#   much less than the sphere, which leaves more room in a gate. Sideways its corners reach as
+#   far as the sphere.
 DRONE_RADIUS = 0.10
+DRONE_BOX = (0.07, 0.07, 0.02)  # Half size of the simulator's box along the body x, y, z axes
+BOX_MARGIN = 0.01  # Added to every side of the box, safety margin for the real drone
 GATE_OPENING = 0.2  # Half width of the square opening
 GATE_OUTER = 0.36  # Half width of the gate frame
 GATE_DEPTH = 0.01  # Half thickness of the gate frame
@@ -118,7 +124,9 @@ class Track(NamedTuple):
     random_share: Array  # Share of episodes on a random track (level 3) instead of the fixed one
     max_speed: Array  # m/s, flying faster than this is penalized
     time_penalty: Array  # Reward lost per step, the only term that rewards a short lap time
-    drone_radius: Array  # m, collision size of the drone during training
+    drone_radius: Array  # m, collision size of the drone as a sphere
+    drone_box: Array  # (3,) m, half size of the drone as a box, margin included
+    box_collision: Array  # True: the drone collides as the box, False: as the sphere
     pole_radius: Array  # m, collision size of the poles during training
     max_tilt: Array  # rad, roll and pitch command at the action limit
     spin_penalty: Array  # Reward lost per (rad/s)^2 of roll and pitch rate
@@ -149,9 +157,12 @@ def load_track(
     max_delay: int = MAX_DELAY_STEPS,
     random_share: float = 0.0,
     pole_radius: float = POLE_RADIUS,
+    collision: str = "sphere",
+    box_margin: float = BOX_MARGIN,
     drone: str = "cf21B_500",
 ) -> Track:
     """Load the fixed track and the drone parameters."""
+    assert collision in ("sphere", "box"), f"Unknown collision shape {collision}"
     cfg = toml.load(Path(__file__).parents[3] / "config" / config)["env"]
     track, noise = cfg["track"], cfg["randomizations"]
     order = jnp.array(track["gate_order"])
@@ -174,6 +185,8 @@ def load_track(
         max_speed=f32(max_speed),
         time_penalty=f32(time_penalty),
         drone_radius=f32(drone_radius),
+        drone_box=f32(DRONE_BOX) + box_margin,
+        box_collision=jnp.asarray(collision == "box"),
         pole_radius=f32(pole_radius),
         max_tilt=f32(max_tilt),
         spin_penalty=f32(spin_penalty),
@@ -279,8 +292,28 @@ def to_gate_frames(pos: Array, gates_pos: Array, gates_quat: Array) -> Array:
     return Rotation.from_quat(gates_quat).apply(pos - gates_pos, inverse=True)
 
 
-def check_gates(last_pos: Array, pos: Array, state: State, track: Track) -> tuple[Array, Array]:
-    """Check the motion of one step against all gates.
+def drone_reach(axes: Array, rpy: Array, track: Track) -> Array:
+    """How far the drone extends from its center along each of the given directions.
+
+    This is the only place where the two collision shapes differ. The sphere reaches its radius
+    in every direction. The box is turned with the drone, so its reach depends on the attitude:
+    a level drone reaches 2 cm (plus margin) upwards, a tilted one more.
+
+    Args:
+        axes: Unit vectors in the world frame, shape (..., 3).
+        rpy: Attitude of the drone, shape (3,).
+        track: Holds the collision shape and its size.
+
+    Returns:
+        The reach in m along each axis, shape (...).
+    """
+    body_axes = Rotation.from_euler("xyz", rpy).as_matrix()  # Columns: body x, y, z in the world
+    box = jnp.abs(axes @ body_axes) @ track.drone_box  # Each box side adds its share
+    return jnp.where(track.box_collision, box, track.drone_radius)
+
+
+def check_gates(last_pos: Array, state: State, track: Track) -> tuple[Array, Array]:
+    """Check the motion of one step, from ``last_pos`` to ``state.pos``, against all gates.
 
     Returns:
         passed: True if the drone flew through its target gate in the right direction.
@@ -288,21 +321,22 @@ def check_gates(last_pos: Array, pos: Array, state: State, track: Track) -> tupl
             has just passed.
     """
     last = to_gate_frames(last_pos, state.gates_pos, state.gates_quat)  # (G, 3)
-    now = to_gate_frames(pos, state.gates_pos, state.gates_quat)
+    now = to_gate_frames(state.pos, state.gates_pos, state.gates_quat)
+    # Reach of the drone along the x (through the gate), y and z axis of every gate
+    gate_axes = jnp.swapaxes(Rotation.from_quat(state.gates_quat).as_matrix(), -1, -2)  # (G, 3, 3)
+    reach = drone_reach(gate_axes, state.rpy, track)  # (G, 3)
     # Where did the drone cross each gate plane? If it did not cross, use the current position.
     crossed = last[:, 0] * now[:, 0] < 0
     alpha = jnp.where(crossed, last[:, 0] / (last[:, 0] - now[:, 0]), 1.0)
     yz = last[:, 1:] + alpha[:, None] * (now[:, 1:] - last[:, 1:])
-    offset = jnp.max(jnp.abs(yz), axis=-1)  # Distance from the gate center line, square norm
+    offset = jnp.abs(yz)  # Distance from the gate center line, sideways and vertically
 
-    in_opening = offset < GATE_OPENING - track.drone_radius
-    in_frame = ~in_opening & (offset < GATE_OUTER + track.drone_radius)
-    at_plane = crossed | (jnp.abs(now[:, 0]) < GATE_DEPTH + track.drone_radius)
+    in_opening = jnp.all(offset < GATE_OPENING - reach[:, 1:], axis=-1)
+    in_frame = ~in_opening & jnp.all(offset < GATE_OUTER + reach[:, 1:], axis=-1)
+    at_plane = crossed | (jnp.abs(now[:, 0]) < GATE_DEPTH + reach[:, 0])
     hit_frame = at_plane & in_frame
-    reach = STAND_HALF_WIDTH + track.drone_radius
-    hit_stand = (
-        (jnp.abs(now[:, 0]) < reach) & (jnp.abs(now[:, 1]) < reach) & (now[:, 2] < -GATE_OUTER)
-    )
+    at_stand = jnp.all(jnp.abs(now[:, :2]) < STAND_HALF_WIDTH + reach[:, :2], axis=-1)
+    hit_stand = at_stand & (now[:, 2] < -GATE_OUTER)
 
     gate = track.gate_sequence[state.target]
     right_way = (now[gate, 0] - last[gate, 0]) * track.gate_direction[state.target] > 0
@@ -320,11 +354,16 @@ def check_gates(last_pos: Array, pos: Array, state: State, track: Track) -> tupl
     return passed, jnp.any(hit_frame | hit_stand) | backed_out
 
 
-def check_obstacles(pos: Array, state: State, track: Track) -> Array:
+def check_obstacles(state: State, track: Track) -> Array:
     """True if the drone touches one of the vertical poles."""
-    dist = jnp.linalg.norm(pos[:2] - state.obstacles_pos[:, :2], axis=-1)
-    below_top = pos[2] < state.obstacles_pos[:, 2] + track.drone_radius
-    return jnp.any((dist < track.pole_radius + track.drone_radius) & below_top)
+    to_drone = state.pos[:2] - state.obstacles_pos[:, :2]  # (O, 2), horizontal
+    dist = jnp.linalg.norm(to_drone, axis=-1)
+    # Reach of the drone towards each pole, and downwards
+    towards = jnp.concatenate([to_drone / (dist[:, None] + 1e-6), jnp.zeros((N_OBSTACLES, 1))], -1)
+    sideways = drone_reach(towards, state.rpy, track)  # (O,)
+    down = drone_reach(jnp.array([0.0, 0.0, 1.0]), state.rpy, track)
+    below_top = state.pos[2] < state.obstacles_pos[:, 2] + down
+    return jnp.any((dist < track.pole_radius + sideways) & below_top)
 
 
 def approach_distance(
@@ -577,10 +616,10 @@ def step(state: State, action: Array, track: Track) -> tuple[State, Array, Array
     moved = simulate(state, command, track)
 
     # 2) Check what happened during this step
-    passed, hit_gate = check_gates(state.pos, moved.pos, state, track)
+    passed, hit_gate = check_gates(state.pos, moved, track)
     out_of_bounds = jnp.any((moved.pos < track.pos_low) | (moved.pos > track.pos_high))
     out_of_bounds |= (moved.pos[2] <= 0.0) & (state.step > TAKEOFF_STEPS)  # Landed outside takeoff
-    hit_pole = check_obstacles(moved.pos, state, track)
+    hit_pole = check_obstacles(moved, track)
     crashed = hit_gate | hit_pole | out_of_bounds
     target = state.target + passed
     finished = target >= track.gate_sequence.shape[0]
