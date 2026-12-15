@@ -1,11 +1,35 @@
 # Lab commands
 
 ```bash
+cd ~/repos/lsy_drone_racing && git fetch && git checkout Kevin_RL && git pull
+```
+
+```bash
 python scripts/deploy.py --config level2.toml
 ```
 
 ```bash
-E2E_POLICY=policy_backout.npz python scripts/deploy.py --config level2.toml
+E2E_POLICY=policy_l3n.npz python scripts/deploy.py --config level2.toml
+```
+
+```bash
+E2E_POLICY=policy_l3n.npz python scripts/deploy.py --config level3.toml
+```
+
+```bash
+E2E_POLICY=policy_l3h.npz python scripts/deploy.py --config level2.toml
+```
+
+```bash
+E2E_POLICY=policy_l3h.npz python scripts/deploy.py --config level3.toml
+```
+
+```bash
+E2E_POLICY=policy_l3m.npz python scripts/deploy.py --config level3.toml
+```
+
+```bash
+E2E_POLICY=policy_l3g.npz python scripts/deploy.py --config level3.toml
 ```
 
 ```bash
