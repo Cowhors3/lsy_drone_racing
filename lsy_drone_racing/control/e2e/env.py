@@ -77,6 +77,9 @@ R_SPIN = 0.002  # Default penalty on roll and pitch rates, ``--spin_penalty`` al
 R_SPEED = 0.2  # Penalty on flying faster than MAX_SPEED
 R_POLE = 0.1  # Penalty per step right at a pole, fades to zero at POLE_MARGIN
 POLE_MARGIN = 0.4  # m, horizontal distance the drone should keep from the poles
+# s, how far ahead the flight path is checked for poles. With 0 only the current distance counts,
+# which at 2 m/s warns 0.2 s before the pole. Train with ``--pole_lookahead`` to warn earlier.
+POLE_LOOKAHEAD = 0.0
 MAX_SPEED = 2.0  # m/s, default speed limit. Train with ``--max_speed`` for faster laps
 
 # Domain randomization, makes the policy robust to the differences between simulation and the
@@ -128,6 +131,7 @@ class Track(NamedTuple):
     drone_box: Array  # (3,) m, half size of the drone as a box, margin included
     box_collision: Array  # True: the drone collides as the box, False: as the sphere
     pole_radius: Array  # m, collision size of the poles during training
+    pole_lookahead: Array  # s, how far ahead the reward checks the flight path for poles
     max_tilt: Array  # rad, roll and pitch command at the action limit
     spin_penalty: Array  # Reward lost per (rad/s)^2 of roll and pitch rate
     thrust_range: Array  # Thrust of the real drone differs by up to this fraction
@@ -159,6 +163,7 @@ def load_track(
     pole_radius: float = POLE_RADIUS,
     collision: str = "sphere",
     box_margin: float = BOX_MARGIN,
+    pole_lookahead: float = POLE_LOOKAHEAD,
     drone: str = "cf21B_500",
 ) -> Track:
     """Load the fixed track and the drone parameters."""
@@ -188,6 +193,7 @@ def load_track(
         drone_box=f32(DRONE_BOX) + box_margin,
         box_collision=jnp.asarray(collision == "box"),
         pole_radius=f32(pole_radius),
+        pole_lookahead=f32(pole_lookahead),
         max_tilt=f32(max_tilt),
         spin_penalty=f32(spin_penalty),
         thrust_range=f32(thrust_range),
@@ -501,6 +507,22 @@ def update_seen(state: State, track: Track) -> State:
     )
 
 
+def pole_clearance(pos: Array, vel: Array, obstacles_pos: Array, lookahead: Array) -> Array:
+    """How close the drone comes to a pole if it keeps flying straight on for ``lookahead`` s.
+
+    Checking the path instead of the position lets the reward object while there is still time
+    to steer: a drone heading straight for a pole is told so before it gets there.
+
+    Returns:
+        The smallest horizontal distance to any pole on that stretch of path, in m.
+    """
+    to_pole = obstacles_pos[:, :2] - pos[:2]  # (O, 2)
+    speed_sq = jnp.sum(vel[:2] ** 2) + 1e-6
+    # Time at which the drone is nearest to each pole, limited to the stretch that is checked
+    t_nearest = jnp.clip(to_pole @ vel[:2] / speed_sq, 0.0, lookahead)  # (O,)
+    return jnp.min(jnp.linalg.norm(to_pole - t_nearest[:, None] * vel[:2], axis=-1))
+
+
 # region 7. Reset and step
 
 
@@ -642,7 +664,7 @@ def step(state: State, action: Array, track: Track) -> tuple[State, Array, Array
     )
     progress = distance(state.pos) - distance(moved.pos)
     # The true pole positions are only revealed at close range, so the policy must keep a margin
-    pole_dist = jnp.min(jnp.linalg.norm(moved.pos[:2] - state.obstacles_pos[:, :2], axis=-1))
+    pole_dist = pole_clearance(moved.pos, moved.vel, state.obstacles_pos, track.pole_lookahead)
     too_close = jnp.maximum(1.0 - pole_dist / POLE_MARGIN, 0.0)
     reward = (
         R_PROGRESS * progress
