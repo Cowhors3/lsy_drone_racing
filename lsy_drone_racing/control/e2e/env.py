@@ -99,10 +99,12 @@ VEL_NOISE = 0.05  # m/s, the velocity is estimated and therefore noisier
 RPY_NOISE = 0.01  # rad
 
 # Older policies lack the last blocks (all gates, poles sorted by distance, which objects have
-# been seen). New blocks are appended at the end, so that the controller can still fly older
-# policies by cutting the observation to their input size.
+# been seen, poles relative to the path). New blocks are appended at the end, so that the
+# controller can still fly older policies by cutting the observation to their input size.
 OBS_DIM = 3 + 3 + 9 + 6 * N_GATES_AHEAD + 2 * N_OBSTACLES + ACTION_DIM * N_ACTION_HISTORY
 OBS_DIM += 6 * N_GATES + 2 * N_OBSTACLES + N_GATES + 2 * N_OBSTACLES
+OBS_DIM += 2 * N_OBSTACLES
+PATH_MIN_LENGTH = 0.3  # m, closer to the gate than this the path direction fades out
 
 
 # region 2. Track
@@ -413,6 +415,25 @@ def approach_distance(
 # region 6. Observation
 
 
+def poles_on_path(to_gate: Array, to_poles: Array) -> Array:
+    """Where the poles stand relative to the straight line from the drone to the next gate.
+
+    A pole blocks the way if it stands ahead of the drone and close to this line. Reading that
+    off the plain positions takes a rotation, which the network would have to work out itself.
+
+    Args:
+        to_gate: Offset from the drone to the next gate, shape (3,).
+        to_poles: Horizontal offsets from the drone to the poles, shape (O, 2).
+
+    Returns:
+        For each pole how far ahead it is along the line and how far to its left, shape (O, 2).
+    """
+    # Right at the gate the direction of the line is undefined, so the values fade to zero there
+    ahead = to_gate[:2] / jnp.maximum(jnp.linalg.norm(to_gate[:2]), PATH_MIN_LENGTH)
+    left = jnp.stack([-ahead[1], ahead[0]])
+    return jnp.stack([to_poles @ ahead, to_poles @ left], axis=-1)
+
+
 def observe(
     pos: Array,
     vel: Array,
@@ -443,7 +464,8 @@ def observe(
 
     The next gates tell the policy where to go. All gates and poles tell it what stands in the
     way. The poles are given twice: in the order of their ids, and sorted from the nearest to the
-    farthest. On a random track the nearest pole is the one that matters, whatever its id.
+    farthest. On a random track the nearest pole is the one that matters, whatever its id. The
+    sorted poles are also given relative to the line to the next gate, see ``poles_on_path``.
 
     The seen flags tell the policy which positions are exact. An object that has not been seen
     yet may stand up to 15 cm from where it is reported, so it needs a wider berth.
@@ -460,6 +482,7 @@ def observe(
     nearest_first = jnp.argsort(jnp.linalg.norm(obstacle_offset, axis=-1))
     parts += [all_offset, all_normal, obstacle_offset[nearest_first]]
     parts += [gates_seen, obstacles_seen, obstacles_seen[nearest_first]]
+    parts += [poles_on_path(gate_offset[0], obstacle_offset[nearest_first])]
     return jnp.concatenate([p.reshape(-1) for p in parts])
 
 

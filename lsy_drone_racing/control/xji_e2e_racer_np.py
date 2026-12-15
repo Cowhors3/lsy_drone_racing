@@ -72,6 +72,11 @@ def observe(obs: dict[str, NDArray[np.floating]], last_actions: NDArray) -> NDAr
     # Which positions are exact: objects that have been within sensor range
     poles_seen = np.asarray(obs["obstacles_visited"])
     parts += [obs["gates_visited"], poles_seen, poles_seen[nearest_first]]
+    # The sorted poles relative to the line to the next gate: how far ahead, how far to its left
+    ahead = gate_offset[0, :2] / max(np.linalg.norm(gate_offset[0, :2]), env.PATH_MIN_LENGTH)
+    left = np.array([-ahead[1], ahead[0]])
+    to_poles = obstacle_offset[nearest_first]
+    parts += [np.stack([to_poles @ ahead, to_poles @ left], axis=-1)]
     return np.concatenate([np.asarray(p, dtype=np.float32).reshape(-1) for p in parts])
 
 
