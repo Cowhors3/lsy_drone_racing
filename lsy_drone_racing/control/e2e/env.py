@@ -61,6 +61,9 @@ GATE_OUTER = 0.36  # Half width of the gate frame
 GATE_DEPTH = 0.01  # Half thickness of the gate frame
 STAND_HALF_WIDTH = 0.05  # The stand is a square post below the frame
 POLE_RADIUS = 0.015  # Real size. Train with ``--pole_radius`` to make the policy keep its distance
+# m, extra distance to keep from the plane of the gate just passed while going around its frame.
+# Train with ``--frame_margin`` so that the policy does not turn back right along the frame.
+FRAME_MARGIN = 0.0
 N_GATES_AHEAD = 2  # The policy is told which two gates come next
 N_GATES = 4  # Gates and poles on the track. The policy sees all of them to avoid their frames
 N_OBSTACLES = 4
@@ -134,6 +137,7 @@ class Track(NamedTuple):
     box_collision: Array  # True: the drone collides as the box, False: as the sphere
     pole_radius: Array  # m, collision size of the poles during training
     pole_lookahead: Array  # s, how far ahead the reward checks the flight path for poles
+    frame_margin: Array  # m, extra distance to keep from the frame of the gate just passed
     max_tilt: Array  # rad, roll and pitch command at the action limit
     spin_penalty: Array  # Reward lost per (rad/s)^2 of roll and pitch rate
     thrust_range: Array  # Thrust of the real drone differs by up to this fraction
@@ -166,6 +170,7 @@ def load_track(
     collision: str = "sphere",
     box_margin: float = BOX_MARGIN,
     pole_lookahead: float = POLE_LOOKAHEAD,
+    frame_margin: float = FRAME_MARGIN,
     drone: str = "cf21B_500",
 ) -> Track:
     """Load the fixed track and the drone parameters."""
@@ -196,6 +201,7 @@ def load_track(
         box_collision=jnp.asarray(collision == "box"),
         pole_radius=f32(pole_radius),
         pole_lookahead=f32(pole_lookahead),
+        frame_margin=f32(frame_margin),
         max_tilt=f32(max_tilt),
         spin_penalty=f32(spin_penalty),
         thrust_range=f32(thrust_range),
@@ -339,14 +345,21 @@ def check_gates(last_pos: Array, state: State, track: Track) -> tuple[Array, Arr
     yz = last[:, 1:] + alpha[:, None] * (now[:, 1:] - last[:, 1:])
     offset = jnp.abs(yz)  # Distance from the gate center line, sideways and vertically
 
+    gate = track.gate_sequence[state.target]
+    last_pass = jnp.maximum(state.target - 1, 0)
+    last_gate = track.gate_sequence[last_pass]
+    # The frame of the gate just passed counts as thicker by the margin. The policy otherwise
+    # turns back around it as close as this check allows, which is too close in the simulator.
+    just_passed = (jnp.arange(N_GATES) == last_gate) & (state.target > 0) & (last_gate != gate)
+    depth = GATE_DEPTH + reach[:, 0] + track.frame_margin * just_passed
+
     in_opening = jnp.all(offset < GATE_OPENING - reach[:, 1:], axis=-1)
     in_frame = ~in_opening & jnp.all(offset < GATE_OUTER + reach[:, 1:], axis=-1)
-    at_plane = crossed | (jnp.abs(now[:, 0]) < GATE_DEPTH + reach[:, 0])
+    at_plane = crossed | (jnp.abs(now[:, 0]) < depth)
     hit_frame = at_plane & in_frame
     at_stand = jnp.all(jnp.abs(now[:, :2]) < STAND_HALF_WIDTH + reach[:, :2], axis=-1)
     hit_stand = at_stand & (now[:, 2] < -GATE_OUTER)
 
-    gate = track.gate_sequence[state.target]
     right_way = (now[gate, 0] - last[gate, 0]) * track.gate_direction[state.target] > 0
     passed = crossed[gate] & in_opening[gate] & right_way
 
@@ -354,8 +367,6 @@ def check_gates(last_pos: Array, state: State, track: Track) -> tuple[Array, Arr
     # learns to dip a few centimeters into a gate and reverse out of it when the next gate lies
     # behind it. Coming back through the opening of the gate just passed therefore ends the
     # episode, so the drone has to fly through completely and go around the frame.
-    last_pass = jnp.maximum(state.target - 1, 0)
-    last_gate = track.gate_sequence[last_pass]
     came_back = (now[last_gate, 0] - last[last_gate, 0]) * track.gate_direction[last_pass] < 0
     backed_out = crossed[last_gate] & in_opening[last_gate] & came_back
     backed_out &= (state.target > 0) & (last_gate != gate)  # The same gate may be the next target

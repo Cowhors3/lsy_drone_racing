@@ -279,6 +279,7 @@ def train(
     collision: str = "sphere",
     box_margin: float = env.BOX_MARGIN,
     pole_lookahead: float = env.POLE_LOOKAHEAD,
+    frame_margin: float = env.FRAME_MARGIN,
     init: str | None = None,
     out: str = POLICY_PATH.name,
     **overrides: int | float,
@@ -318,6 +319,9 @@ def train(
         pole_lookahead: How many seconds ahead the pole penalty checks the flight path. With
             0 the penalty only starts 0.4 m from a pole, too late to steer at speed. With 0.8
             the drone is penalized as soon as it heads for a pole less than 0.8 s away.
+        frame_margin: Extra distance in m to keep from the plane of the gate just passed. After
+            a gate the policy often has to turn back around its frame, and it learns to do so as
+            close to the frame as the collision check allows. A margin keeps it clear.
         init: File name of saved weights in ``control/e2e/`` to continue from, instead of
             starting with a random network.
         out: File name of the saved weights inside ``control/e2e/``. The controller flies
@@ -340,6 +344,7 @@ def train(
         collision,
         box_margin,
         pole_lookahead,
+        frame_margin,
     )
     path = POLICY_PATH.parent / out
     n_updates = cfg.total_steps // (cfg.n_envs * cfg.n_steps)
@@ -366,7 +371,7 @@ def train(
         f"tilt limit {max_tilt} rad, spin penalty {spin_penalty}, thrust +-{thrust_range:.0%}, "
         f"attitude bias +-{bias_range} rad, delay up to {20 * max_delay} ms, "
         f"random tracks {random_share:.0%}, pole radius {pole_radius} m, "
-        f"pole lookahead {pole_lookahead} s, "
+        f"pole lookahead {pole_lookahead} s, frame margin {frame_margin} m, "
         f"start from {init or 'scratch'}, "
         f"saving to {path.name}"
     )
