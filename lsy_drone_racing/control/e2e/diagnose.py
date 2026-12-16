@@ -77,7 +77,8 @@ def diagnose(
         config: Level file in ``config/`` that defines the fixed track.
         n_episodes: Resets per track type. About half of them start on the pad and are counted.
         seed: Random seed, use the same one to compare two policies on the same tracks.
-        track_options: Conditions as in training, e.g. ``--max_delay 4 --thrust_range 0.25``.
+        track_options: Conditions as in training, e.g. ``--max_delay 4 --thrust_range 0.25``
+            or ``--collision box``.
     """
     actor, max_tilt = load_policy(POLICY_PATH.with_name(policy))
     n_targets = len(env.load_track(config).gate_sequence)

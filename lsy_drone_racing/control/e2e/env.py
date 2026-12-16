@@ -47,14 +47,23 @@ MAX_TILT = 0.6  # rad, default roll and pitch limit. Train with ``--max_tilt`` f
 N_ACTION_HISTORY = 2  # Past actions in the observation, lets the policy cope with delay
 
 # Geometry of the course hardware (see envs/assets/gate.xml and obstacle.xml)
-# Drone approximated as a sphere. The simulator uses a 0.14 m wide box, so 0.10 leaves 3 cm of
-# margin on each side. Train with ``--drone_radius`` to trade this margin for speed.
+# The drone has two collision shapes, chosen with ``--collision``:
+# - "sphere" (default): the same reach in every direction. 0.10 m is 3 cm more than the arms.
+#   Train with ``--drone_radius`` to trade this margin for speed.
+# - "box": the flat box the simulator checks, turned with the drone. Above and below it reaches
+#   much less than the sphere, which leaves more room in a gate. Sideways its corners reach as
+#   far as the sphere.
 DRONE_RADIUS = 0.10
+DRONE_BOX = (0.07, 0.07, 0.02)  # Half size of the simulator's box along the body x, y, z axes
+BOX_MARGIN = 0.01  # Added to every side of the box, safety margin for the real drone
 GATE_OPENING = 0.2  # Half width of the square opening
 GATE_OUTER = 0.36  # Half width of the gate frame
 GATE_DEPTH = 0.01  # Half thickness of the gate frame
 STAND_HALF_WIDTH = 0.05  # The stand is a square post below the frame
 POLE_RADIUS = 0.015  # Real size. Train with ``--pole_radius`` to make the policy keep its distance
+# m, extra distance to keep from the plane of the gate just passed while going around its frame.
+# Train with ``--frame_margin`` so that the policy does not turn back right along the frame.
+FRAME_MARGIN = 0.0
 N_GATES_AHEAD = 2  # The policy is told which two gates come next
 N_GATES = 4  # Gates and poles on the track. The policy sees all of them to avoid their frames
 N_OBSTACLES = 4
@@ -71,6 +80,9 @@ R_SPIN = 0.002  # Default penalty on roll and pitch rates, ``--spin_penalty`` al
 R_SPEED = 0.2  # Penalty on flying faster than MAX_SPEED
 R_POLE = 0.1  # Penalty per step right at a pole, fades to zero at POLE_MARGIN
 POLE_MARGIN = 0.4  # m, horizontal distance the drone should keep from the poles
+# s, how far ahead the flight path is checked for poles. With 0 only the current distance counts,
+# which at 2 m/s warns 0.2 s before the pole. Train with ``--pole_lookahead`` to warn earlier.
+POLE_LOOKAHEAD = 0.0
 MAX_SPEED = 2.0  # m/s, default speed limit. Train with ``--max_speed`` for faster laps
 
 # Domain randomization, makes the policy robust to the differences between simulation and the
@@ -90,10 +102,12 @@ VEL_NOISE = 0.05  # m/s, the velocity is estimated and therefore noisier
 RPY_NOISE = 0.01  # rad
 
 # Older policies lack the last blocks (all gates, poles sorted by distance, which objects have
-# been seen). New blocks are appended at the end, so that the controller can still fly older
-# policies by cutting the observation to their input size.
+# been seen, poles relative to the path). New blocks are appended at the end, so that the
+# controller can still fly older policies by cutting the observation to their input size.
 OBS_DIM = 3 + 3 + 9 + 6 * N_GATES_AHEAD + 2 * N_OBSTACLES + ACTION_DIM * N_ACTION_HISTORY
 OBS_DIM += 6 * N_GATES + 2 * N_OBSTACLES + N_GATES + 2 * N_OBSTACLES
+OBS_DIM += 2 * N_OBSTACLES
+PATH_MIN_LENGTH = 0.3  # m, closer to the gate than this the path direction fades out
 
 
 # region 2. Track
@@ -118,8 +132,12 @@ class Track(NamedTuple):
     random_share: Array  # Share of episodes on a random track (level 3) instead of the fixed one
     max_speed: Array  # m/s, flying faster than this is penalized
     time_penalty: Array  # Reward lost per step, the only term that rewards a short lap time
-    drone_radius: Array  # m, collision size of the drone during training
+    drone_radius: Array  # m, collision size of the drone as a sphere
+    drone_box: Array  # (3,) m, half size of the drone as a box, margin included
+    box_collision: Array  # True: the drone collides as the box, False: as the sphere
     pole_radius: Array  # m, collision size of the poles during training
+    pole_lookahead: Array  # s, how far ahead the reward checks the flight path for poles
+    frame_margin: Array  # m, extra distance to keep from the frame of the gate just passed
     max_tilt: Array  # rad, roll and pitch command at the action limit
     spin_penalty: Array  # Reward lost per (rad/s)^2 of roll and pitch rate
     thrust_range: Array  # Thrust of the real drone differs by up to this fraction
@@ -149,9 +167,14 @@ def load_track(
     max_delay: int = MAX_DELAY_STEPS,
     random_share: float = 0.0,
     pole_radius: float = POLE_RADIUS,
+    collision: str = "sphere",
+    box_margin: float = BOX_MARGIN,
+    pole_lookahead: float = POLE_LOOKAHEAD,
+    frame_margin: float = FRAME_MARGIN,
     drone: str = "cf21B_500",
 ) -> Track:
     """Load the fixed track and the drone parameters."""
+    assert collision in ("sphere", "box"), f"Unknown collision shape {collision}"
     cfg = toml.load(Path(__file__).parents[3] / "config" / config)["env"]
     track, noise = cfg["track"], cfg["randomizations"]
     order = jnp.array(track["gate_order"])
@@ -174,7 +197,11 @@ def load_track(
         max_speed=f32(max_speed),
         time_penalty=f32(time_penalty),
         drone_radius=f32(drone_radius),
+        drone_box=f32(DRONE_BOX) + box_margin,
+        box_collision=jnp.asarray(collision == "box"),
         pole_radius=f32(pole_radius),
+        pole_lookahead=f32(pole_lookahead),
+        frame_margin=f32(frame_margin),
         max_tilt=f32(max_tilt),
         spin_penalty=f32(spin_penalty),
         thrust_range=f32(thrust_range),
@@ -279,8 +306,28 @@ def to_gate_frames(pos: Array, gates_pos: Array, gates_quat: Array) -> Array:
     return Rotation.from_quat(gates_quat).apply(pos - gates_pos, inverse=True)
 
 
-def check_gates(last_pos: Array, pos: Array, state: State, track: Track) -> tuple[Array, Array]:
-    """Check the motion of one step against all gates.
+def drone_reach(axes: Array, rpy: Array, track: Track) -> Array:
+    """How far the drone extends from its center along each of the given directions.
+
+    This is the only place where the two collision shapes differ. The sphere reaches its radius
+    in every direction. The box is turned with the drone, so its reach depends on the attitude:
+    a level drone reaches 2 cm (plus margin) upwards, a tilted one more.
+
+    Args:
+        axes: Unit vectors in the world frame, shape (..., 3).
+        rpy: Attitude of the drone, shape (3,).
+        track: Holds the collision shape and its size.
+
+    Returns:
+        The reach in m along each axis, shape (...).
+    """
+    body_axes = Rotation.from_euler("xyz", rpy).as_matrix()  # Columns: body x, y, z in the world
+    box = jnp.abs(axes @ body_axes) @ track.drone_box  # Each box side adds its share
+    return jnp.where(track.box_collision, box, track.drone_radius)
+
+
+def check_gates(last_pos: Array, state: State, track: Track) -> tuple[Array, Array]:
+    """Check the motion of one step, from ``last_pos`` to ``state.pos``, against all gates.
 
     Returns:
         passed: True if the drone flew through its target gate in the right direction.
@@ -288,23 +335,31 @@ def check_gates(last_pos: Array, pos: Array, state: State, track: Track) -> tupl
             has just passed.
     """
     last = to_gate_frames(last_pos, state.gates_pos, state.gates_quat)  # (G, 3)
-    now = to_gate_frames(pos, state.gates_pos, state.gates_quat)
+    now = to_gate_frames(state.pos, state.gates_pos, state.gates_quat)
+    # Reach of the drone along the x (through the gate), y and z axis of every gate
+    gate_axes = jnp.swapaxes(Rotation.from_quat(state.gates_quat).as_matrix(), -1, -2)  # (G, 3, 3)
+    reach = drone_reach(gate_axes, state.rpy, track)  # (G, 3)
     # Where did the drone cross each gate plane? If it did not cross, use the current position.
     crossed = last[:, 0] * now[:, 0] < 0
     alpha = jnp.where(crossed, last[:, 0] / (last[:, 0] - now[:, 0]), 1.0)
     yz = last[:, 1:] + alpha[:, None] * (now[:, 1:] - last[:, 1:])
-    offset = jnp.max(jnp.abs(yz), axis=-1)  # Distance from the gate center line, square norm
-
-    in_opening = offset < GATE_OPENING - track.drone_radius
-    in_frame = ~in_opening & (offset < GATE_OUTER + track.drone_radius)
-    at_plane = crossed | (jnp.abs(now[:, 0]) < GATE_DEPTH + track.drone_radius)
-    hit_frame = at_plane & in_frame
-    reach = STAND_HALF_WIDTH + track.drone_radius
-    hit_stand = (
-        (jnp.abs(now[:, 0]) < reach) & (jnp.abs(now[:, 1]) < reach) & (now[:, 2] < -GATE_OUTER)
-    )
+    offset = jnp.abs(yz)  # Distance from the gate center line, sideways and vertically
 
     gate = track.gate_sequence[state.target]
+    last_pass = jnp.maximum(state.target - 1, 0)
+    last_gate = track.gate_sequence[last_pass]
+    # The frame of the gate just passed counts as thicker by the margin. The policy otherwise
+    # turns back around it as close as this check allows, which is too close in the simulator.
+    just_passed = (jnp.arange(N_GATES) == last_gate) & (state.target > 0) & (last_gate != gate)
+    depth = GATE_DEPTH + reach[:, 0] + track.frame_margin * just_passed
+
+    in_opening = jnp.all(offset < GATE_OPENING - reach[:, 1:], axis=-1)
+    in_frame = ~in_opening & jnp.all(offset < GATE_OUTER + reach[:, 1:], axis=-1)
+    at_plane = crossed | (jnp.abs(now[:, 0]) < depth)
+    hit_frame = at_plane & in_frame
+    at_stand = jnp.all(jnp.abs(now[:, :2]) < STAND_HALF_WIDTH + reach[:, :2], axis=-1)
+    hit_stand = at_stand & (now[:, 2] < -GATE_OUTER)
+
     right_way = (now[gate, 0] - last[gate, 0]) * track.gate_direction[state.target] > 0
     passed = crossed[gate] & in_opening[gate] & right_way
 
@@ -312,19 +367,22 @@ def check_gates(last_pos: Array, pos: Array, state: State, track: Track) -> tupl
     # learns to dip a few centimeters into a gate and reverse out of it when the next gate lies
     # behind it. Coming back through the opening of the gate just passed therefore ends the
     # episode, so the drone has to fly through completely and go around the frame.
-    last_pass = jnp.maximum(state.target - 1, 0)
-    last_gate = track.gate_sequence[last_pass]
     came_back = (now[last_gate, 0] - last[last_gate, 0]) * track.gate_direction[last_pass] < 0
     backed_out = crossed[last_gate] & in_opening[last_gate] & came_back
     backed_out &= (state.target > 0) & (last_gate != gate)  # The same gate may be the next target
     return passed, jnp.any(hit_frame | hit_stand) | backed_out
 
 
-def check_obstacles(pos: Array, state: State, track: Track) -> Array:
+def check_obstacles(state: State, track: Track) -> Array:
     """True if the drone touches one of the vertical poles."""
-    dist = jnp.linalg.norm(pos[:2] - state.obstacles_pos[:, :2], axis=-1)
-    below_top = pos[2] < state.obstacles_pos[:, 2] + track.drone_radius
-    return jnp.any((dist < track.pole_radius + track.drone_radius) & below_top)
+    to_drone = state.pos[:2] - state.obstacles_pos[:, :2]  # (O, 2), horizontal
+    dist = jnp.linalg.norm(to_drone, axis=-1)
+    # Reach of the drone towards each pole, and downwards
+    towards = jnp.concatenate([to_drone / (dist[:, None] + 1e-6), jnp.zeros((N_OBSTACLES, 1))], -1)
+    sideways = drone_reach(towards, state.rpy, track)  # (O,)
+    down = drone_reach(jnp.array([0.0, 0.0, 1.0]), state.rpy, track)
+    below_top = state.pos[2] < state.obstacles_pos[:, 2] + down
+    return jnp.any((dist < track.pole_radius + sideways) & below_top)
 
 
 def approach_distance(
@@ -368,6 +426,25 @@ def approach_distance(
 # region 6. Observation
 
 
+def poles_on_path(to_gate: Array, to_poles: Array) -> Array:
+    """Where the poles stand relative to the straight line from the drone to the next gate.
+
+    A pole blocks the way if it stands ahead of the drone and close to this line. Reading that
+    off the plain positions takes a rotation, which the network would have to work out itself.
+
+    Args:
+        to_gate: Offset from the drone to the next gate, shape (3,).
+        to_poles: Horizontal offsets from the drone to the poles, shape (O, 2).
+
+    Returns:
+        For each pole how far ahead it is along the line and how far to its left, shape (O, 2).
+    """
+    # Right at the gate the direction of the line is undefined, so the values fade to zero there
+    ahead = to_gate[:2] / jnp.maximum(jnp.linalg.norm(to_gate[:2]), PATH_MIN_LENGTH)
+    left = jnp.stack([-ahead[1], ahead[0]])
+    return jnp.stack([to_poles @ ahead, to_poles @ left], axis=-1)
+
+
 def observe(
     pos: Array,
     vel: Array,
@@ -398,7 +475,8 @@ def observe(
 
     The next gates tell the policy where to go. All gates and poles tell it what stands in the
     way. The poles are given twice: in the order of their ids, and sorted from the nearest to the
-    farthest. On a random track the nearest pole is the one that matters, whatever its id.
+    farthest. On a random track the nearest pole is the one that matters, whatever its id. The
+    sorted poles are also given relative to the line to the next gate, see ``poles_on_path``.
 
     The seen flags tell the policy which positions are exact. An object that has not been seen
     yet may stand up to 15 cm from where it is reported, so it needs a wider berth.
@@ -415,6 +493,7 @@ def observe(
     nearest_first = jnp.argsort(jnp.linalg.norm(obstacle_offset, axis=-1))
     parts += [all_offset, all_normal, obstacle_offset[nearest_first]]
     parts += [gates_seen, obstacles_seen, obstacles_seen[nearest_first]]
+    parts += [poles_on_path(gate_offset[0], obstacle_offset[nearest_first])]
     return jnp.concatenate([p.reshape(-1) for p in parts])
 
 
@@ -460,6 +539,22 @@ def update_seen(state: State, track: Track) -> State:
         gates_seen=state.gates_seen | (gate_dist < track.sensor_range),
         obstacles_seen=state.obstacles_seen | (obstacle_dist < track.sensor_range),
     )
+
+
+def pole_clearance(pos: Array, vel: Array, obstacles_pos: Array, lookahead: Array) -> Array:
+    """How close the drone comes to a pole if it keeps flying straight on for ``lookahead`` s.
+
+    Checking the path instead of the position lets the reward object while there is still time
+    to steer: a drone heading straight for a pole is told so before it gets there.
+
+    Returns:
+        The smallest horizontal distance to any pole on that stretch of path, in m.
+    """
+    to_pole = obstacles_pos[:, :2] - pos[:2]  # (O, 2)
+    speed_sq = jnp.sum(vel[:2] ** 2) + 1e-6
+    # Time at which the drone is nearest to each pole, limited to the stretch that is checked
+    t_nearest = jnp.clip(to_pole @ vel[:2] / speed_sq, 0.0, lookahead)  # (O,)
+    return jnp.min(jnp.linalg.norm(to_pole - t_nearest[:, None] * vel[:2], axis=-1))
 
 
 # region 7. Reset and step
@@ -577,10 +672,10 @@ def step(state: State, action: Array, track: Track) -> tuple[State, Array, Array
     moved = simulate(state, command, track)
 
     # 2) Check what happened during this step
-    passed, hit_gate = check_gates(state.pos, moved.pos, state, track)
+    passed, hit_gate = check_gates(state.pos, moved, track)
     out_of_bounds = jnp.any((moved.pos < track.pos_low) | (moved.pos > track.pos_high))
     out_of_bounds |= (moved.pos[2] <= 0.0) & (state.step > TAKEOFF_STEPS)  # Landed outside takeoff
-    hit_pole = check_obstacles(moved.pos, state, track)
+    hit_pole = check_obstacles(moved, track)
     crashed = hit_gate | hit_pole | out_of_bounds
     target = state.target + passed
     finished = target >= track.gate_sequence.shape[0]
@@ -603,7 +698,7 @@ def step(state: State, action: Array, track: Track) -> tuple[State, Array, Array
     )
     progress = distance(state.pos) - distance(moved.pos)
     # The true pole positions are only revealed at close range, so the policy must keep a margin
-    pole_dist = jnp.min(jnp.linalg.norm(moved.pos[:2] - state.obstacles_pos[:, :2], axis=-1))
+    pole_dist = pole_clearance(moved.pos, moved.vel, state.obstacles_pos, track.pole_lookahead)
     too_close = jnp.maximum(1.0 - pole_dist / POLE_MARGIN, 0.0)
     reward = (
         R_PROGRESS * progress

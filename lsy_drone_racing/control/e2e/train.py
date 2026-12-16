@@ -23,6 +23,11 @@ One policy for level 2 and level 3: 70 % of the episodes on random tracks, the r
     python -m lsy_drone_racing.control.e2e.train --random_share 0.7 --total_steps 5e8 \
         --out policy_l3.npz
 
+Collide as the flat box of the simulator instead of a sphere, which leaves more room in a gate:
+
+    python -m lsy_drone_racing.control.e2e.train --init policy_l3g.npz --collision box \
+        --random_share 0.7 --max_speed 3.0 --time_penalty 0.02 --out policy_l3_box.npz
+
 Continue training saved weights with different settings (``--max_tilt`` must stay the same):
 
     python -m lsy_drone_racing.control.e2e.train --init policy_fast.npz --time_penalty 0.03 \
@@ -271,6 +276,10 @@ def train(
     max_delay: int = env.MAX_DELAY_STEPS,
     random_share: float = 0.0,
     pole_radius: float = env.POLE_RADIUS,
+    collision: str = "sphere",
+    box_margin: float = env.BOX_MARGIN,
+    pole_lookahead: float = env.POLE_LOOKAHEAD,
+    frame_margin: float = env.FRAME_MARGIN,
     init: str | None = None,
     out: str = POLICY_PATH.name,
     **overrides: int | float,
@@ -284,8 +293,9 @@ def train(
             It rises from the default to this value during the first half of training. A policy
             that is hurried from the start never learns to finish the track. With ``init`` the
             policy can already fly, so the value applies from the first step.
-        drone_radius: Collision size of the drone in m. Smaller values leave less safety margin
-            around gates and poles, which lets the policy fly tighter and faster lines.
+        drone_radius: Collision size of the drone in m when it collides as a sphere. Smaller
+            values leave less safety margin around gates and poles, which lets the policy fly
+            tighter and faster lines.
         max_tilt: Largest roll and pitch command in rad. More tilt gives sharper turns and a
             more aggressive flight. The value is stored in the weights file.
         spin_penalty: Reward lost per (rad/s)^2 of roll and pitch rate. Lower values allow
@@ -300,6 +310,18 @@ def train(
             both levels.
         pole_radius: Collision size of the poles in m. The real poles are thin. Thicker poles
             in training end every close pass in a crash, so the policy learns to keep away.
+        collision: Shape of the drone in collision checks. "sphere" reaches ``drone_radius``
+            in every direction. "box" is the flat box the simulator checks, turned with the
+            drone: 14 x 14 x 4 cm plus ``box_margin``. It leaves more room above and below, so
+            gates can be passed faster. The weights are flown by the same controller either way.
+        box_margin: Added to every side of the box in m. 0 is the exact size of the simulator,
+            the default keeps a margin for the real drone.
+        pole_lookahead: How many seconds ahead the pole penalty checks the flight path. With
+            0 the penalty only starts 0.4 m from a pole, too late to steer at speed. With 0.8
+            the drone is penalized as soon as it heads for a pole less than 0.8 s away.
+        frame_margin: Extra distance in m to keep from the plane of the gate just passed. After
+            a gate the policy often has to turn back around its frame, and it learns to do so as
+            close to the frame as the collision check allows. A margin keeps it clear.
         init: File name of saved weights in ``control/e2e/`` to continue from, instead of
             starting with a random network.
         out: File name of the saved weights inside ``control/e2e/``. The controller flies
@@ -319,6 +341,10 @@ def train(
         max_delay,
         random_share,
         pole_radius,
+        collision,
+        box_margin,
+        pole_lookahead,
+        frame_margin,
     )
     path = POLICY_PATH.parent / out
     n_updates = cfg.total_steps // (cfg.n_envs * cfg.n_steps)
@@ -339,11 +365,13 @@ def train(
 
     batch_size = cfg.n_envs * cfg.n_steps
     print(f"Training on {jax.devices()[0]}: {n_updates} updates of {batch_size} steps")
+    shape = f"box +{box_margin} m" if collision == "box" else f"sphere {drone_radius} m"
     print(
-        f"Speed limit {max_speed} m/s, time penalty {time_penalty}, drone radius {drone_radius} m, "
+        f"Speed limit {max_speed} m/s, time penalty {time_penalty}, drone as {shape}, "
         f"tilt limit {max_tilt} rad, spin penalty {spin_penalty}, thrust +-{thrust_range:.0%}, "
         f"attitude bias +-{bias_range} rad, delay up to {20 * max_delay} ms, "
         f"random tracks {random_share:.0%}, pole radius {pole_radius} m, "
+        f"pole lookahead {pole_lookahead} s, frame margin {frame_margin} m, "
         f"start from {init or 'scratch'}, "
         f"saving to {path.name}"
     )
