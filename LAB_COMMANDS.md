@@ -47,11 +47,3 @@ E2E_POLICY=policy_l3g.npz python scripts/deploy.py --config level3.toml
 ```bash
 cd ~/repos/lsy_drone_racing && git add -f logs && git commit -m "Add lab flight logs 1223" && git push
 ```
-
-```bash
-git config user.name "Cowhors3"
-git config user.email "Cowhors3@users.noreply.github.com"
-git add -f logs
-git commit -m "Add lab flight logs"
-git push
-```
