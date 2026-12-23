@@ -64,6 +64,10 @@ POLE_RADIUS = 0.015  # Real size. Train with ``--pole_radius`` to make the polic
 # m, extra distance to keep from the plane of the gate just passed while going around its frame.
 # Train with ``--frame_margin`` so that the policy does not turn back right along the frame.
 FRAME_MARGIN = 0.0
+# m, extra size of the frame of the gate just passed, upwards and sideways. Train with
+# ``--frame_clearance`` so that the policy flies back over or around that frame with room to
+# spare. The real drone climbs less than the simulated one and hit the top of the frame.
+FRAME_CLEARANCE = 0.0
 N_GATES_AHEAD = 2  # The policy is told which two gates come next
 N_GATES = 4  # Gates and poles on the track. The policy sees all of them to avoid their frames
 N_OBSTACLES = 4
@@ -89,6 +93,9 @@ MAX_SPEED = 2.0  # m/s, default speed limit. Train with ``--max_speed`` for fast
 # real drone. Each value is redrawn for every episode.
 MASS_RANGE = 0.005  # kg, +-
 THRUST_SCALE_RANGE = 0.15  # Default +-15 % thrust, covers battery level and motor wear
+# Thrust of the real drone relative to the model. The lab logs of 16 Dec give 0.80 to 0.89,
+# falling as the battery drains. Train with ``--thrust_center 0.9`` to center the range there.
+THRUST_SCALE_CENTER = 1.0
 RPY_GAIN_RANGE = 0.20  # +-20 % strength of the onboard attitude response
 RPY_BIAS_RANGE = 0.03  # rad, default constant roll and pitch offset of the real drone
 START_YAW_RANGE = 0.2  # rad, the drone is never placed perfectly straight
@@ -137,10 +144,12 @@ class Track(NamedTuple):
     box_collision: Array  # True: the drone collides as the box, False: as the sphere
     pole_radius: Array  # m, collision size of the poles during training
     pole_lookahead: Array  # s, how far ahead the reward checks the flight path for poles
-    frame_margin: Array  # m, extra distance to keep from the frame of the gate just passed
+    frame_margin: Array  # m, extra distance to keep from the plane of the gate just passed
+    frame_clearance: Array  # m, extra room to keep above and beside the frame of that gate
     max_tilt: Array  # rad, roll and pitch command at the action limit
     spin_penalty: Array  # Reward lost per (rad/s)^2 of roll and pitch rate
-    thrust_range: Array  # Thrust of the real drone differs by up to this fraction
+    thrust_center: Array  # Thrust of the real drone relative to the model, middle of the range
+    thrust_range: Array  # Thrust of the real drone differs from the center by up to this much
     bias_range: Array  # rad, the real drone holds roll and pitch with up to this offset
     max_delay: Array  # Commands arrive up to this many control steps late
     # Drone model
@@ -171,6 +180,8 @@ def load_track(
     box_margin: float = BOX_MARGIN,
     pole_lookahead: float = POLE_LOOKAHEAD,
     frame_margin: float = FRAME_MARGIN,
+    frame_clearance: float = FRAME_CLEARANCE,
+    thrust_center: float = THRUST_SCALE_CENTER,
     drone: str = "cf21B_500",
 ) -> Track:
     """Load the fixed track and the drone parameters."""
@@ -202,8 +213,10 @@ def load_track(
         pole_radius=f32(pole_radius),
         pole_lookahead=f32(pole_lookahead),
         frame_margin=f32(frame_margin),
+        frame_clearance=f32(frame_clearance),
         max_tilt=f32(max_tilt),
         spin_penalty=f32(spin_penalty),
+        thrust_center=f32(thrust_center),
         thrust_range=f32(thrust_range),
         bias_range=f32(bias_range),
         max_delay=jnp.asarray(min(max_delay, DELAY_BUFFER)),
@@ -348,13 +361,15 @@ def check_gates(last_pos: Array, state: State, track: Track) -> tuple[Array, Arr
     gate = track.gate_sequence[state.target]
     last_pass = jnp.maximum(state.target - 1, 0)
     last_gate = track.gate_sequence[last_pass]
-    # The frame of the gate just passed counts as thicker by the margin. The policy otherwise
-    # turns back around it as close as this check allows, which is too close in the simulator.
+    # The frame of the gate just passed counts as thicker by the margin and as larger by the
+    # clearance. The policy otherwise turns back around it, or over its top, as close as this
+    # check allows. That is too close in the simulator and hits the frame on the real drone.
     just_passed = (jnp.arange(N_GATES) == last_gate) & (state.target > 0) & (last_gate != gate)
     depth = GATE_DEPTH + reach[:, 0] + track.frame_margin * just_passed
+    outer = GATE_OUTER + reach[:, 1:] + track.frame_clearance * just_passed[:, None]
 
     in_opening = jnp.all(offset < GATE_OPENING - reach[:, 1:], axis=-1)
-    in_frame = ~in_opening & jnp.all(offset < GATE_OUTER + reach[:, 1:], axis=-1)
+    in_frame = ~in_opening & jnp.all(offset < outer, axis=-1)
     at_plane = crossed | (jnp.abs(now[:, 0]) < depth)
     hit_frame = at_plane & in_frame
     at_stand = jnp.all(jnp.abs(now[:, :2]) < STAND_HALF_WIDTH + reach[:, :2], axis=-1)
@@ -393,6 +408,7 @@ def approach_distance(
     last_gate_pos: Array,
     last_gate_quat: Array,
     has_last_gate: Array,
+    clearance: Array,
 ) -> Array:
     """Length of the way to an aim point that guides the drone to the front of the next gate.
 
@@ -401,7 +417,8 @@ def approach_distance(
     is off the gate axis, and moves into the gate center as the drone lines up.
 
     The way is measured around the gate the drone has just passed. If the straight line to the
-    aim point goes back through that gate, the way leads over the top of its frame instead.
+    aim point goes back through that gate, the way leads over the top of its frame instead,
+    higher by ``clearance`` (the ``frame_clearance`` of the track).
     """
     local = Rotation.from_quat(gate_quat).apply(pos - gate_pos, inverse=True)
     along = local[0] * direction  # Negative in front of the gate, positive behind it
@@ -415,7 +432,7 @@ def approach_distance(
     b = last_rot.apply(aim - last_gate_pos, inverse=True)
     crosses = a[0] * b[0] < 0
     hit = a + jnp.where(crosses, a[0] / (a[0] - b[0]), 0.0) * (b - a)
-    top = GATE_OUTER + DETOUR_CLEARANCE
+    top = GATE_OUTER + DETOUR_CLEARANCE + clearance
     blocked = has_last_gate & crosses & (jnp.max(jnp.abs(hit[1:])) < top)
     # Detour point above the frame, on the side of the gate where the drone currently is
     via = jnp.array([jnp.sign(a[0]) * DETOUR_CLEARANCE, hit[1], top])
@@ -647,7 +664,7 @@ def reset(key: Array, track: Track) -> State:
         gates_seen=jnp.zeros(track.gates_pos.shape[0], dtype=bool),
         obstacles_seen=jnp.zeros(track.obstacles_pos.shape[0], dtype=bool),
         mass=mass,
-        thrust_scale=1.0 + uniform(keys[11], track.thrust_range),
+        thrust_scale=track.thrust_center + uniform(keys[11], track.thrust_range),
         rpy_gain=1.0 + uniform(keys[15], RPY_GAIN_RANGE),
         rpy_bias=jnp.array([1.0, 1.0, 0.0]) * uniform(keys[16], track.bias_range, (3,)),
         delay=jax.random.randint(keys[12], (), 0, track.max_delay + 1),
@@ -695,6 +712,7 @@ def step(state: State, action: Array, track: Track) -> tuple[State, Array, Array
         last_gate_pos=state.gates_pos[last_gate],
         last_gate_quat=state.gates_quat[last_gate],
         has_last_gate=(state.target > 0) & (last_gate != gate),
+        clearance=track.frame_clearance,
     )
     progress = distance(state.pos) - distance(moved.pos)
     # The true pole positions are only revealed at close range, so the policy must keep a margin

@@ -280,6 +280,8 @@ def train(
     box_margin: float = env.BOX_MARGIN,
     pole_lookahead: float = env.POLE_LOOKAHEAD,
     frame_margin: float = env.FRAME_MARGIN,
+    frame_clearance: float = env.FRAME_CLEARANCE,
+    thrust_center: float = env.THRUST_SCALE_CENTER,
     init: str | None = None,
     out: str = POLICY_PATH.name,
     **overrides: int | float,
@@ -322,6 +324,13 @@ def train(
         frame_margin: Extra distance in m to keep from the plane of the gate just passed. After
             a gate the policy often has to turn back around its frame, and it learns to do so as
             close to the frame as the collision check allows. A margin keeps it clear.
+        frame_clearance: Extra room in m to keep above and beside the frame of the gate just
+            passed. When the next gate lies behind, the policy climbs and flies back over the
+            frame, as low as the collision check allows. The real drone climbs less and hits the
+            top of the frame, so train with 0.1 to 0.15.
+        thrust_center: Middle of the randomized thrust, as a share of the model. The real drone
+            reaches 0.80 to 0.89 depending on the battery. With 0.9 and ``thrust_range`` 0.2 the
+            policy trains on 0.7 to 1.1 instead of mostly stronger drones.
         init: File name of saved weights in ``control/e2e/`` to continue from, instead of
             starting with a random network.
         out: File name of the saved weights inside ``control/e2e/``. The controller flies
@@ -345,6 +354,8 @@ def train(
         box_margin,
         pole_lookahead,
         frame_margin,
+        frame_clearance,
+        thrust_center,
     )
     path = POLICY_PATH.parent / out
     n_updates = cfg.total_steps // (cfg.n_envs * cfg.n_steps)
@@ -368,10 +379,12 @@ def train(
     shape = f"box +{box_margin} m" if collision == "box" else f"sphere {drone_radius} m"
     print(
         f"Speed limit {max_speed} m/s, time penalty {time_penalty}, drone as {shape}, "
-        f"tilt limit {max_tilt} rad, spin penalty {spin_penalty}, thrust +-{thrust_range:.0%}, "
+        f"tilt limit {max_tilt} rad, spin penalty {spin_penalty}, "
+        f"thrust {thrust_center} +-{thrust_range}, "
         f"attitude bias +-{bias_range} rad, delay up to {20 * max_delay} ms, "
         f"random tracks {random_share:.0%}, pole radius {pole_radius} m, "
         f"pole lookahead {pole_lookahead} s, frame margin {frame_margin} m, "
+        f"frame clearance {frame_clearance} m, "
         f"start from {init or 'scratch'}, "
         f"saving to {path.name}"
     )
